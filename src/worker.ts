@@ -145,13 +145,35 @@ function blockOf(workspaceId: string, raw: string, lang: string, seen: Map<strin
   return { id: `${wsidOf(workspaceId)}:${h}:${k}`, uuid: h, index: k, lang, text }
 }
 
-function notifyText(r: { id: string; text: string; code: number | null; seconds: number; out: string }): string {
+const NOTIFY_HEAD = 5
+const NOTIFY_TAIL = 10
+
+function cleanOut(out: string, text: string): string {
+  let lines = out.split('\n').map((l) => l.replace(/\s+$/, ''))
+  const first = text.split('\n')[0].trim()
+  const echo = first ? lines.slice(0, 5).findIndex((l) => l.includes(first)) : -1
+  if (echo >= 0) lines = lines.slice(echo + 1 + Math.max(0, text.split('\n').length - 1))
+  while (lines.length && lines[lines.length - 1] === '') lines.pop()
+  if (lines.length && /[%$#>]$/.test(lines[lines.length - 1]) && /\S+@\S+/.test(lines[lines.length - 1])) lines.pop()
+  while (lines.length && lines[lines.length - 1] === '') lines.pop()
+  return lines.join('\n')
+}
+
+function notifyText(r: { id: string; text: string; code: number | null; seconds: number; out: string; terminal?: string }): string {
   const [, uuid, index] = r.id.split(':')
   const lines = plain(r.out).replace(/\n+$/, '').split('\n')
-  const tail = lines.slice(-NOTIFY_TAIL_LINES).join('\n')
-  const cut = lines.length > NOTIFY_TAIL_LINES ? ` (last ${NOTIFY_TAIL_LINES} of ${lines.length} lines)` : ''
+  let shown: string[]
+  let cut = ''
+  if (lines.length > NOTIFY_HEAD + NOTIFY_TAIL) {
+    const skipped = lines.length - NOTIFY_HEAD - NOTIFY_TAIL
+    shown = [...lines.slice(0, NOTIFY_HEAD), `... (${skipped} lines skipped) ...`, ...lines.slice(-NOTIFY_TAIL)]
+    cut = ` (first ${NOTIFY_HEAD} and last ${NOTIFY_TAIL} of ${lines.length} lines)`
+  } else {
+    shown = lines
+  }
   return [
     `[Chat Run] Block ${String(uuid).slice(0, 8)}:${index} finished: exit ${r.code === null ? 'unknown' : r.code}, ${r.seconds.toFixed(1)} s.`,
+    ...(r.terminal ? [`Terminal: ${r.terminal}`] : []),
     '',
     'Command:',
     '```bash',
@@ -160,7 +182,7 @@ function notifyText(r: { id: string; text: string; code: number | null; seconds:
     '',
     `Output${cut}:`,
     '```',
-    tail,
+    shown.join('\n'),
     '```'
   ].join('\n')
 }
@@ -595,11 +617,71 @@ function rtName(chat: ChatChoice): string {
   return `chat-run-${wsidOf(String(chat.workspaceId ?? ""))}`
 }
 
-function rtHook(name: string): string {
-  return (
+const CR_JS = `const { execFileSync } = require('child_process')
+const ORCA = '/Applications/Orca.app/Contents/Resources/bin/orca'
+const LANGS = new Set(['bash', 'sh', 'zsh', 'shell'])
+const FENCE = /\`\`\`([A-Za-z0-9_+-]*)[^\\n]*\\n([\\s\\S]*?)\`\`\`/g
+function cli(args) {
+  const out = JSON.parse(execFileSync(ORCA, [...args, '--json'], { encoding: 'utf8', maxBuffer: 64 << 20 }))
+  if (out && out.ok === false) throw new Error((out.error && out.error.message) || 'orca failed')
+  return out.result
+}
+function chat(wt) {
+  const all = (cli(['agent', 'list']).agents || []).filter((a) => a.kind === 'chat' && a.agent === 'claude' && a.worktreeId === wt && a.orcaSessionId)
+  all.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  if (!all.length) throw new Error('no Claude chat in this workspace')
+  return all[0]
+}
+function blocks(c) {
+  const out = []
+  for (const e of cli(['agent', 'read', 'orca_session_id:' + c.orcaSessionId, '--limit', '100']).entries || []) {
+    if (!e || e.role !== 'assistant' || typeof e.text !== 'string') continue
+    for (const m of e.text.matchAll(FENCE)) if (LANGS.has((m[1] || '').toLowerCase())) out.push(m[2].replace(/\\n+$/, ''))
+  }
+  return out.slice(-50)
+}
+function pick(list, n) {
+  const i = n === 'last' ? list.length : Number(n)
+  if (!Number.isInteger(i) || i < 1 || i > list.length) throw new Error('no block ' + n + ' (1..' + list.length + ')')
+  return [i, list[i - 1]]
+}
+try {
+  const [cmd, wt, n, rc, secs] = process.argv.slice(2)
+  const c = chat(wt)
+  const list = blocks(c)
+  if (cmd === 'list') {
+    process.stdout.write((c.title || c.orcaSessionId) + '\\n')
+    list.forEach((t, i) => {
+      const lines = t.split('\\n')
+      process.stdout.write(String(i + 1).padStart(3) + '  ' + lines[0] + (lines.length > 1 ? '  (+' + (lines.length - 1) + ' lines)' : '') + '\\n')
+    })
+  } else if (cmd === 'get') {
+    process.stdout.write(pick(list, n)[1])
+  } else if (cmd === 'notify') {
+    const [i, t] = pick(list, n)
+    const msg = ['[Chat Run] Block ' + i + ' run from the terminal finished: exit ' + rc + ', ' + secs + ' s.', 'Terminal: chat-run-' + ((/(?:workspace:|folder:)([0-9a-f-]+)$/.exec(wt) || [])[1] || wt.split('::')[0]).slice(0, 8) + ' (this machine)', '', 'Command:', '\`\`\`bash', t, '\`\`\`', '', 'Output: see the terminal.'].join('\\n')
+    cli(['agent', 'send', 'orca_session_id:' + c.orcaSessionId, msg])
+  }
+} catch (e) {
+  process.stderr.write('chat-run: ' + (e && e.message ? e.message : String(e)) + '\\n')
+  process.exit(1)
+}
+`
+
+const CR_ZSH = `__cr_js(){ ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca ~/.orca-chat-run.js "$@"; }
+crl(){ __cr_js list "$CR_WT"; }
+crr(){ local __t __s __rc; [ -n "$1" ] || { print -u2 'usage: crr N'; return 2; }; __t=$(__cr_js get "$CR_WT" "$1") || return 1; print -r -- "$__t"; __s=$SECONDS; eval "$__t"; __rc=$?; __cr_js notify "$CR_WT" "$1" $__rc $((SECONDS-__s)); return $__rc; }
+crrl(){ crr last; }
+`
+
+function rtSetup(name: string, worktreeId: string): string[] {
+  const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64')
+  const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+  return [
+    ` print -r -- ${q(b64(CR_JS))} | base64 -D > ~/.orca-chat-run.js; print -r -- ${q(b64(CR_ZSH))} | base64 -D > ~/.orca-chat-run.zsh; export CR_WT=${q(worktreeId)}; source ~/.orca-chat-run.zsh`,
     ` __cr_n=0; __cr_rc=0; __cr_save(){ __cr_rc=$?; }; __cr_emit(){ __cr_n=$((__cr_n+1)); printf '\\033]2;${name} rc=%s n=%s\\007' "$__cr_rc" "$__cr_n"; };` +
-    ' if [ -n "$ZSH_VERSION" ]; then precmd_functions=(__cr_save $precmd_functions __cr_emit); else PROMPT_COMMAND="__cr_save${PROMPT_COMMAND:+; $PROMPT_COMMAND}; __cr_emit"; fi; clear'
-  )
+      ' if [ -n "$ZSH_VERSION" ]; then precmd_functions=(__cr_save $precmd_functions __cr_emit); else PROMPT_COMMAND="__cr_save${PROMPT_COMMAND:+; $PROMPT_COMMAND}; __cr_emit"; fi; clear'
+  ]
 }
 
 const RT_TITLE = /rc=(-?\d+) n=(\d+)/
@@ -677,12 +759,30 @@ class RemoteTerm {
     this.terminalId = String(handle)
     this.orca.log(`rterm create key=${this.key} name=${this.name} host=${this.chat.hostName} worktree=${this.chat.workspaceId} handle=${handle}`)
     if (!(await this.waitWritable(10_000))) throw new Error(`terminal ${handle} did not become writable within 10 s`)
-    await this.cli(['terminal', 'send', '--terminal', this.terminalId, '--text', `${rtHook(this.name)}\r`])
+    for (const line of rtSetup(this.name, String(this.chat.workspaceId))) {
+      await this.cli(['terminal', 'send', '--terminal', this.terminalId, '--text', `${line}\r`])
+      await sleep(300)
+    }
     for (let i = 0; i < 25; i++) {
       if ((await this.title()) !== null) break
       await sleep(400)
     }
     return this.terminalId
+  }
+
+  async restart(): Promise<string> {
+    if (this.busy) throw new Error('a block is still running')
+    if (!this.chat.workspaceId) throw new Error('chat has no workspace id')
+    const old = await this.find()
+    if (old) {
+      await this.cli(['terminal', 'close', '--terminal', old, '--tab'], 30_000)
+      this.orca.log(`rterm restart key=${this.key} name=${this.name} closed=${old}`)
+    }
+    this.terminalId = null
+    this.lines = []
+    await this.orca.storage.set(RT_ID_PREFIX + this.key, null)
+    for (let i = 0; i < 15 && (await this.find()); i++) await sleep(200)
+    return this.ensure()
   }
 
   async adopt(): Promise<void> {
@@ -758,7 +858,9 @@ class RemoteTerm {
     this.busy = true
     try {
       const terminalId = await this.ensure()
-      const before = await this.read()
+      const rd0 = await this.cli(['terminal', 'read', '--terminal', terminalId, '--limit', '1']).catch(() => null)
+      const cursor0 = rd0?.terminal?.latestCursor ?? rd0?.terminal?.nextCursor ?? null
+      const before = cursor0 === null ? await this.read() : []
       const n0 = (await this.title())?.n ?? 0
       await this.cli(['terminal', 'send', '--terminal', terminalId, '--text', `\x1b[200~${text}\x1b[201~\r`])
       const startedAt = Date.now()
@@ -777,10 +879,26 @@ class RemoteTerm {
             }
             if (changedAt && Date.now() - changedAt >= RT_SETTLE_MS) break
           }
-          const after = await this.read().catch(() => [] as string[])
-          let common = 0
-          while (common < before.length && common < after.length && before[common] === after[common]) common++
-          onDone({ code: changedAt ? lastRc : null, seconds: ((changedAt || Date.now()) - startedAt) / 1000, out: after.slice(common).join('\n') })
+          let out = ''
+          if (cursor0 !== null) {
+            const parts: string[] = []
+            let cursor: any = cursor0
+            for (let page = 0; page < 20; page++) {
+              const rd = await this.cli(['terminal', 'read', '--terminal', terminalId, '--cursor', String(cursor), '--limit', '2000']).catch(() => null)
+              const t = rd?.terminal
+              if (!t) break
+              parts.push(...(t.tail ?? []).map((l: any) => plain(String(l))))
+              if (!t.limited || t.nextCursor == null || t.nextCursor === t.latestCursor) break
+              cursor = t.nextCursor
+            }
+            out = parts.join('\n')
+          } else {
+            const after = await this.read().catch(() => [] as string[])
+            let common = 0
+            while (common < before.length && common < after.length && before[common] === after[common]) common++
+            out = after.slice(common).join('\n')
+          }
+          onDone({ code: changedAt ? lastRc : null, seconds: ((changedAt || Date.now()) - startedAt) / 1000, out: cleanOut(out, text) })
         } finally {
           this.busy = false
         }
@@ -816,6 +934,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   }, RT_POLL_MS)
   stopRemotePoll = () => clearInterval(remotePoll)
 
+  orca.panels.handle('rterm.restart', async ({ key }) => {
+    const t = remoteFor(key)
+    if (!t) return { ok: false, error: 'chat not known; re-read the chat' }
+    try {
+      const handle = await t.restart()
+      remoteCurrent = key
+      await t.poll()
+      return { ok: true, handle, lines: t.lines.slice(-500) }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+
   orca.panels.handle('rterm.input', async ({ key, data }) => {
     const t = remoteFor(key)
     if (!t) return { ok: false }
@@ -849,7 +980,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             if (!t.chat.host) orcaId = (await findOrcaChat(chatInfo.get(key)))?.id
             if (!orcaId) throw new Error(`no Orca chat in workspace ${t.chat.workspaceId ?? '?'}`)
             const env = t.chat.host ? ['--environment', String(t.chat.host)] : []
-            await run(ORCA_CLI, ['agent', 'send', `orca_session_id:${orcaId}`, notifyText({ id, text, ...res }), '--json', ...env], 30_000)
+            await run(ORCA_CLI, ['agent', 'send', `orca_session_id:${orcaId}`, notifyText({ id, text, ...res, terminal: `${t.name} (handle ${t.terminalId}${t.chat.host ? `, environment ${t.chat.hostName}` : ", this machine"})` }), '--json', ...env], 30_000)
             notified = true
           } catch (e) {
             error = e instanceof Error ? e.message : String(e)

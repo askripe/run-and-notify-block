@@ -25,7 +25,8 @@ machine and on paired Orca servers.
   workspace. The worker finds it with `orca terminal list` (by its saved handle or by name) and
   creates it with `orca terminal create` only when there is none, so there is never more than one;
   a closed one is created again on the next run. For a paired server every call carries
-  `--environment <server>`. The block goes in as one bracketed paste.
+  `--environment <server>`. The block goes in as one bracketed paste. **Restart shell** creates the
+  terminal when there is none, or closes its tab and creates it again.
 - **Mirrors the terminal.** The panel's xterm.js shows that terminal's screen
   (`orca terminal read --screen`, every 0.3 s, plain text). What you type in the panel is sent to
   the terminal in 50 ms batches (`orca terminal send`), enough to answer a prompt.
@@ -34,10 +35,22 @@ machine and on paired Orca servers.
   disabled for 5 s after a run of that block (other blocks can be run at once), so a double click
   does not run it twice.
 - **Reports to the chat.** With **Notify chat** on (the default), when the block finishes the worker
-  sends the chat a message with the exit code, the duration, the command and the last 40 output
-  lines (`orca agent send`, with `--environment` for a paired server). The end of a block and its
-  exit code come from a shell hook the plugin types into the terminal once: after each command it
-  sets the terminal title to `chat-run-<id> rc=<code> n=<count>`.
+  sends the chat a message with the exit code, the duration, the terminal (name, handle, machine),
+  the command and its output: the first 5 and the last 10 lines (`orca agent send`, with
+  `--environment` for a paired server). The output is read from the terminal from a cursor taken
+  just before the block was sent, without the echoed command and the final prompt. The end of a
+  block and its exit code come from a shell hook the plugin types into the terminal when it
+  creates it: after each command it sets the terminal title to `chat-run-<id> rc=<code> n=<count>`.
+- **Runs blocks from the terminal itself** (for example from Orca's phone app, which shows no
+  plugin panels). When it creates the terminal the plugin also writes `~/.orca-chat-run.js` and
+  `~/.orca-chat-run.zsh` on that machine and defines three zsh commands there:
+  - `crl` lists the numbered blocks of the newest Claude chat of this workspace;
+  - `crr N` prints block N, runs it in this terminal and tells the chat the exit code and the
+    duration (without the output: it stays in the terminal);
+  - `crrl` does the same for the last block.
+
+  They run the helper with Orca's own runtime (`ELECTRON_RUN_AS_NODE=1` on the Orca app) and read
+  the chat with the local `orca` CLI, so nothing has to be installed.
 - **Looks like Orca.** Colours and the monospace font come from the panel's `--orca-*` variables
   and follow theme changes.
 

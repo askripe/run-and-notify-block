@@ -197,6 +197,25 @@
     term.write(lines.join('\r\n'))
   }
 
+  $('restart').addEventListener('click', async () => {
+    if (!termKey) return
+    const key = termKey
+    $('restart').disabled = true
+    setStatus('restarting the chat-run terminal…')
+    try {
+      const r = await orca.plugin.request('rterm.restart', { key })
+      if (!r.ok) setStatus(`restart failed: ${r.error}`)
+      else {
+        setStatus(`terminal ${r.handle} ready`)
+        if (termKey === key) showScreen(r.lines || [])
+      }
+    } catch (e) {
+      setStatus(`restart failed: ${e.message || e}`)
+    } finally {
+      $('restart').disabled = false
+    }
+  })
+
   orca.plugin.on('rterm.screen', (p) => { if (remoteChat && p.key === termKey) showScreen(p.lines) })
   orca.plugin.on('term.output', (p) => { if (p.key === termKey) term.write(p.data) })
   orca.plugin.on('term.exit', (p) => { if (p.key === termKey) setStatus(`shell exited (code ${p.code})`) })
@@ -253,18 +272,6 @@
     term.focus()
   })
 
-  async function restartShell() {
-    if (!termKey || remoteChat) return
-    fit.fit()
-    const s = await orca.plugin.request('term.restart', { key: termKey, cols: term.cols, rows: term.rows, kind: 'zsh' })
-    sentSize = `${termKey}:${term.cols}x${term.rows}`
-    term.reset()
-    setStatus(s.running ? `zsh pid ${s.pid}` : 'shell not running')
-  }
-
-  $('restart').addEventListener('click', () => {
-    restartShell().catch((e) => setStatus(`restart failed: ${e.message || e}`))
-  })
 
   async function start() {
     fit.fit()

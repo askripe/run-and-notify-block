@@ -50,6 +50,7 @@ declare module 'orca' {
     'chat.choose': { input: { workspaceId: string; sessionId: string }; output: ChatReadResult }
     'rterm.attach': { input: { key: string }; output: { ok: boolean; running: boolean; lines: string[] } }
     'rterm.input': { input: { key: string; data: string }; output: { ok: boolean } }
+    'rterm.restart': { input: { key: string }; output: { ok: boolean; handle?: string; lines?: string[]; error?: string } }
     'term.attach': { input: { key: string; cols: number; rows: number; kind?: ShellKind }; output: TermState & { key: string; backlog: string } }
     'term.input': { input: { key: string; data: string }; output: { ok: boolean } }
     'term.run': { input: { key: string; id: string; text: string; notify?: boolean }; output: { ok: boolean; runs: RunMark | null; error?: string } }

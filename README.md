@@ -1,33 +1,41 @@
 # Run and Notify Block
 
-An [Orca](https://github.com/stablyai/orca) plugin. It takes the shell code blocks from the Claude
-native chat you work in, runs the one you pick in a terminal inside a sidebar panel, and posts the
-result back to that chat.
+An [Orca](https://github.com/stablyai/orca) plugin. It takes the shell code blocks from a Claude
+native chat, runs the one you pick in an Orca terminal of that chat's workspace, mirrors the
+terminal in a sidebar panel, and posts the result back to the chat. It works for workspaces on this
+machine and on paired Orca servers.
 
 ## What it does
 
 - **Lets you pick the chat.** Orca does not tell plugins which chat tab is selected, so the panel
-  lists the Claude chats of the focused workspace (`agents.list`; `agent.listSessions` as a
-  fallback) and you choose one. The choice is remembered per workspace; the default is the newest.
-- **Follows that chat.** Every 1.5 s the worker re-checks the focused workspace and the chosen
-  chat's transcript `~/.claude/projects/*/<sessionId>.jsonl`. When the file changes it re-reads it
-  and extracts the ```` ```bash ````, `sh`, `zsh` and `shell` fences from assistant messages (the
-  last 50).
+  lists the Claude chats of the focused workspace and you choose one. The choice is remembered per
+  workspace; the default is the newest.
+  - Workspace on this machine: the chats come from `agents.list`; the blocks from the chat's
+    transcript `~/.claude/projects/*/<sessionId>.jsonl`.
+  - Workspace on a paired Orca server (focused, or when Orca gives the plugin no focused
+    workspace): the chats come from `orca agent list --environment <server>` for every saved
+    environment; the blocks from `orca agent read --environment <server>`.
+- **Follows that chat.** Every 1.5 s the worker re-checks the chat and re-reads it when it changed.
+  It takes the ```` ```bash ````, `sh`, `zsh` and `shell` fences from assistant messages (the last
+  50). A block's id is `<workspace id>:<hash of its text>:<n>`, the same from every machine.
 - **One block at a time.** The **Chat Run** panel shows one block with ⏮ ◀ N/M ▶ ⏭. It opens on the
   last block and moves to the last one only when a new block appears.
-- **One terminal per chat.** The panel holds an xterm.js terminal; behind it each chat has its own
-  persistent zsh started by the worker (`/usr/bin/script` gives it a pty). Switching the workspace
-  or the chat switches the terminal, with that chat's earlier output. **▶ Run** pastes the block
-  into the chat's shell as one bracketed paste; you can also type in the terminal. The shell starts
-  in the session's directory (the `cwd` recorded in the transcript), else in the workspace path,
-  else in `~`; **Restart shell** restarts the current chat's shell.
+- **One terminal per workspace.** **▶ Run** runs the block in the Orca terminal
+  `chat-run-<workspace id, 8 chars>` of the chat's workspace, on the machine that holds the
+  workspace. The worker finds it with `orca terminal list` (by its saved handle or by name) and
+  creates it with `orca terminal create` only when there is none, so there is never more than one;
+  a closed one is created again on the next run. For a paired server every call carries
+  `--environment <server>`. The block goes in as one bracketed paste.
+- **Mirrors the terminal.** The panel's xterm.js shows that terminal's screen
+  (`orca terminal read --screen`, every 0.3 s, plain text). What you type in the panel is sent to
+  the terminal in 50 ms batches (`orca terminal send`), enough to answer a prompt.
 - **Marks repeated runs.** Each block keeps a run counter and the time of its last run
   (`✓ ran N× · last HH:MM:SS`). Running a block again is allowed and counted.
 - **Reports to the chat.** With **Notify chat** on (the default), when the block finishes the worker
   sends the chat a message with the exit code, the duration, the command and the last 40 output
-  lines: `orca agent send <orca_session_id> … ` queues it behind the chat's current turn. The end of
-  a block comes from invisible OSC 777 marks that zsh `preexec`/`precmd` hooks print; your own
-  `~/.zshenv`, `~/.zprofile` and `~/.zshrc` are loaded first.
+  lines (`orca agent send`, with `--environment` for a paired server). The end of a block and its
+  exit code come from a shell hook the plugin types into the terminal once: after each command it
+  sets the terminal title to `chat-run-<id> rc=<code> n=<count>`.
 - **Looks like Orca.** Colours and the monospace font come from the panel's `--orca-*` variables
   and follow theme changes.
 
@@ -37,21 +45,21 @@ The **Chat Blocks** panel is a plain list of the blocks found in the transcript.
 
 - The panel does not follow the selected chat tab by itself: Orca does not expose it to plugins
   ([stablyai/orca#44947](https://github.com/stablyai/orca/issues/44947)); pick the chat in the list.
-- The chat to notify is found in `orca agent list` by the workspace; with several chats in one
-  workspace, by title, else the newest.
-- Local workspaces only: the worker runs on the desktop machine and reads that machine's
-  transcripts and starts its shells there.
-- The worker calls the Orca CLI at `/Applications/Orca.app/Contents/Resources/bin/orca`, so
-  notifications work on macOS with Orca installed there.
+- The plugin API cannot reach a paired server's workspaces (its terminal and agent calls go to this
+  Orca's own runtime), so everything for a paired server goes through the Orca CLI with
+  `--environment`. Each call starts a CLI process: the panel's screen and typing lag by a fraction
+  of a second.
+- The chat to notify on this machine is found in `orca agent list` by the workspace; with several
+  chats in one workspace, by title, else the newest.
+- The worker calls the Orca CLI at `/Applications/Orca.app/Contents/Resources/bin/orca` (macOS).
 
 ## Access it asks for
 
-- `trusted-worker`: its own Node.js process with your user's access (it reads `~/.claude/projects`,
-  starts the shells and calls the Orca CLI);
+- `trusted-worker`: its own Node.js process with your user's access (it reads `~/.claude/projects`
+  and calls the Orca CLI, which creates terminals, sends text to them and messages chats);
 - `workspace:read`: the focused workspace;
 - `agent:read`: the chats of the workspace and their session ids;
-- `history:read`: the list of agent sessions (fallback);
-- `storage:own`: the chosen chat, run marks and panel settings.
+- `storage:own`: the chosen chat, the terminal handles, run marks and panel settings.
 
 ## Install for development
 

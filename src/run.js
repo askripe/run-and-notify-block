@@ -44,6 +44,7 @@
   let blocks = []
   let pos = -1
   let sessionId = null
+  let remoteChat = false
   let sentSize = ''
   let termKey = null
 
@@ -61,7 +62,7 @@
 
   function refit() {
     fit.fit()
-    if (!termKey) return
+    if (!termKey || remoteChat) return
     const size = `${termKey}:${term.cols}x${term.rows}`
     if (size === sentSize) return
     orca.plugin
@@ -120,7 +121,9 @@
     for (const c of chats) {
       const o = document.createElement('option')
       o.value = c.sessionId
-      o.textContent = `${c.title || '(untitled)'} · ${c.state} · ${c.sessionId.slice(0, 8)}`
+      o.textContent = c.host
+        ? `[${c.hostName}] ${c.title || '(untitled)'} · ${c.state} · ${(c.orcaId || '').slice(0, 8)}`
+        : `${c.title || '(untitled)'} · ${c.state} · ${c.sessionId.slice(0, 8)}`
       if (c.sessionId === r.sessionId) o.selected = true
       sel.append(o)
     }
@@ -140,12 +143,20 @@
   function applyUpdate(r) {
     renderChats(r)
     if (!r || !r.ok) {
+      blocks = []
+      pos = -1
+      sessionId = null
+      termKey = null
+      sentSize = ''
+      term.reset()
+      render()
       setStatus(r ? `read failed: ${r.error}` : 'no data')
       return
     }
     const sameSession = r.sessionId === sessionId
     const known = new Set(blocks.map((b) => b.id))
     const currentId = current() ? current().id : null
+    remoteChat = true
     blocks = r.blocks || []
     sessionId = r.sessionId
     const hasNew = blocks.some((b) => !known.has(b.id))
@@ -157,6 +168,19 @@
     }
     setStatus(`${r.workspaceName} · ${r.sessionTitle || r.sessionId} · ${blocks.length} shell block(s)`)
     render()
+    if (remoteChat) {
+      setStatus(`${r.workspaceName} · ${r.sessionTitle || r.sessionId} · ${blocks.length} block(s) · chat-run-${(r.blocks[0]?.id || "").split(":")[0]}`)
+      if (termKey !== r.sessionId) {
+        termKey = r.sessionId
+        sentSize = ''
+        term.reset()
+        orca.plugin
+          .request('rterm.attach', { key: termKey })
+          .then((s) => { if (termKey === r.sessionId) showScreen(s.lines || []) })
+          .catch((e) => setStatus(`attach failed: ${e.message || e}`))
+      }
+      return
+    }
     attachTerm(r.sessionId).catch((e) => setStatus(`attach failed: ${e.message || e}`))
   }
 
@@ -166,6 +190,12 @@
     fit.fit()
   })
 
+  function showScreen(lines) {
+    term.reset()
+    term.write(lines.join('\r\n'))
+  }
+
+  orca.plugin.on('rterm.screen', (p) => { if (remoteChat && p.key === termKey) showScreen(p.lines) })
   orca.plugin.on('term.output', (p) => { if (p.key === termKey) term.write(p.data) })
   orca.plugin.on('term.exit', (p) => { if (p.key === termKey) setStatus(`shell exited (code ${p.code})`) })
   orca.plugin.on('chat.update', applyUpdate)
@@ -192,7 +222,8 @@
 
   term.onData((data) => {
     if (!termKey) return
-    orca.plugin.request('term.input', { key: termKey, data }).catch((e) => setStatus(`input failed: ${e.message || e}`))
+    const req = remoteChat ? 'rterm.input' : 'term.input'
+    orca.plugin.request(req, { key: termKey, data }).then((r) => { if (r && r.ok === false) setStatus('no terminal yet: press ▶ Run once') }).catch((e) => setStatus(`input failed: ${e.message || e}`))
   })
 
   $('first').addEventListener('click', () => { pos = 0; render() })
@@ -219,7 +250,7 @@
   })
 
   async function restartShell() {
-    if (!termKey) return
+    if (!termKey || remoteChat) return
     fit.fit()
     const s = await orca.plugin.request('term.restart', { key: termKey, cols: term.cols, rows: term.rows, kind: 'zsh' })
     sentSize = `${termKey}:${term.cols}x${term.rows}`

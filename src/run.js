@@ -45,6 +45,8 @@
   let pos = -1
   let sessionId = null
   let remoteChat = false
+  const RUN_LOCK_MS = 5000
+  const runLock = {}
   let sentSize = ''
   let termKey = null
 
@@ -89,7 +91,7 @@
     $('pos').textContent = blocks.length ? `${pos + 1}/${blocks.length}` : '0/0'
     $('first').disabled = $('prev').disabled = pos <= 0
     $('last').disabled = $('next').disabled = pos >= blocks.length - 1
-    $('run').disabled = !b
+    $('run').disabled = !b || (runLock[b.id] || 0) > Date.now()
     if (!b) {
       blockEl.style.display = 'none'
       return
@@ -234,6 +236,8 @@
   $('run').addEventListener('click', async () => {
     const b = current()
     if (!b || !termKey) return
+    runLock[b.id] = Date.now() + RUN_LOCK_MS
+    setTimeout(render, RUN_LOCK_MS + 50)
     $('run').disabled = true
     try {
       const res = await orca.plugin.request('term.run', { key: termKey, id: b.id, text: b.text, notify: $('notify').checked })

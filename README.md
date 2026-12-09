@@ -30,7 +30,9 @@ machine and on paired Orca servers.
   (`orca terminal read --screen`, every 0.3 s, plain text). What you type in the panel is sent to
   the terminal in 50 ms batches (`orca terminal send`), enough to answer a prompt.
 - **Marks repeated runs.** Each block keeps a run counter and the time of its last run
-  (`✓ ran N× · last HH:MM:SS`). Running a block again is allowed and counted.
+  (`✓ ran N× · last HH:MM:SS`). Running a block again is allowed and counted, but **▶ Run** stays
+  disabled for 5 s after a run of that block (other blocks can be run at once), so a double click
+  does not run it twice.
 - **Reports to the chat.** With **Notify chat** on (the default), when the block finishes the worker
   sends the chat a message with the exit code, the duration, the command and the last 40 output
   lines (`orca agent send`, with `--environment` for a paired server). The end of a block and its

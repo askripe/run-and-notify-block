@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "run-and-notify-block",
   "name": "Run and Notify Block",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Lists the Claude native chats of the focused workspace, local or on a paired Orca server, shows the shell code blocks of the chosen chat, runs a block in that workspace's chat-run terminal, mirrors the terminal in the sidebar panel and reports the result back to the chat.",
   "license": "Apache-2.0",
   "repository": "https://github.com/askripe/run-and-notify-block",

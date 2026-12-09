@@ -24,8 +24,10 @@ export type ChatReadResult = {
   badLines?: number
   assistantMessages?: number
   blocks?: ChatBlock[]
-  sessionsSeen?: { sessionId: string; agent: string; workspaceId: string | null; title: string }[]
+  chats?: ChatChoice[]
 }
+
+export type ChatChoice = { sessionId: string; title: string; state: string; startedAt: number }
 
 export type ShellKind = 'zsh' | 'bash'
 
@@ -35,17 +37,18 @@ declare module 'orca' {
   interface PluginRequests {
     'chat.read': { output: ChatReadResult }
     'chat.follow': { output: ChatReadResult }
-    'term.attach': { input: { cols: number; rows: number; kind?: ShellKind }; output: TermState & { backlog: string } }
-    'term.input': { input: { data: string }; output: { ok: boolean } }
-    'term.run': { input: { id: string; text: string; notify?: boolean }; output: { ok: boolean; runs: RunMark | null; error?: string } }
-    'term.restart': { input: { cols: number; rows: number; kind?: ShellKind }; output: TermState }
-    'term.resize': { input: { cols: number; rows: number }; output: { ok: boolean; tty?: string; error?: string } }
+    'chat.choose': { input: { workspaceId: string; sessionId: string }; output: ChatReadResult }
+    'term.attach': { input: { key: string; cols: number; rows: number; kind?: ShellKind }; output: TermState & { key: string; backlog: string } }
+    'term.input': { input: { key: string; data: string }; output: { ok: boolean } }
+    'term.run': { input: { key: string; id: string; text: string; notify?: boolean }; output: { ok: boolean; runs: RunMark | null; error?: string } }
+    'term.restart': { input: { key: string; cols: number; rows: number; kind?: ShellKind }; output: TermState & { key: string } }
+    'term.resize': { input: { key: string; cols: number; rows: number }; output: { ok: boolean; tty?: string; error?: string } }
   }
   interface PluginPanelEvents {
-    'term.output': { data: string }
-    'term.exit': { code: number | null }
+    'term.output': { key: string; data: string }
+    'term.exit': { key: string; code: number | null }
     'block.sent': { id: string; runs: RunMark }
     'chat.update': ChatReadResult
-    'run.finished': { id: string; code: number | null; seconds: number; notified: boolean; chat?: string; error?: string }
+    'run.finished': { key: string; id: string; code: number | null; seconds: number; notified: boolean; chat?: string; error?: string }
   }
 }

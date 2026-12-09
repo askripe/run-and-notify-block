@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { ChatBlock, ChatReadResult, RunMark, ShellKind, TermState } from './protocol'
+import type { ChatBlock, ChatChoice, ChatReadResult, RunMark, ShellKind, TermState } from './protocol'
 import { promises as fs, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -96,15 +96,17 @@ function plain(s: string): string {
     .replace(/\r/g, '')
 }
 
-let lastChat: { title: string; workspaceId: string | null; sessionId: string; cwd: string | null } | null = null
+type ChatInfo = { title: string; workspaceId: string | null; sessionId: string; cwd: string | null }
 
-async function shellCwd(orca: OrcaWorkerApi): Promise<string> {
-  if (!lastChat) {
+const chatInfo = new Map<string, ChatInfo>()
+
+async function shellCwd(orca: OrcaWorkerApi, key: string): Promise<string> {
+  if (!chatInfo.has(key)) {
     try {
       await readCurrentChat(orca)
     } catch {}
   }
-  const dir = lastChat?.cwd
+  const dir = chatInfo.get(key)?.cwd
   if (dir) {
     try {
       if ((await fs.stat(dir)).isDirectory()) return dir
@@ -113,18 +115,20 @@ async function shellCwd(orca: OrcaWorkerApi): Promise<string> {
   return homedir()
 }
 
-async function findOrcaChat(): Promise<{ id: string; title: string } | null> {
-  if (!lastChat) return null
+async function findOrcaChat(chat: ChatInfo | undefined): Promise<{ id: string; title: string } | null> {
+  if (!chat) return null
   const out = await run(ORCA_CLI, ['agent', 'list', '--json'])
   const data = JSON.parse(out)
-  const chats = (data?.result?.agents ?? []).filter(
-    (a: any) => a.kind === 'chat' && a.agent === 'claude' && a.title === lastChat!.title && a.orcaSessionId
-  )
-  if (chats.length === 0) return null
-  const sameWs = chats.filter((a: any) => lastChat!.workspaceId && a.worktreeId === lastChat!.workspaceId)
-  const pool = sameWs.length ? sameWs : chats
+  const all = (data?.result?.agents ?? []).filter((a: any) => a.kind === 'chat' && a.agent === 'claude' && a.orcaSessionId)
+  const sameWs = chat.workspaceId ? all.filter((a: any) => a.worktreeId === chat.workspaceId) : []
+  const byTitle = (list: any[]) => (chat.title ? list.filter((a: any) => a.title === chat.title) : [])
+  let pool: any[]
+  if (sameWs.length === 1) pool = sameWs
+  else if (sameWs.length > 1) pool = byTitle(sameWs).length ? byTitle(sameWs) : sameWs
+  else pool = byTitle(all)
+  if (pool.length === 0) return null
   pool.sort((a: any, b: any) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-  return { id: pool[0].orcaSessionId, title: pool[0].title }
+  return { id: pool[0].orcaSessionId, title: pool[0].title ?? '' }
 }
 
 function notifyText(r: { id: string; text: string; code: number | null; seconds: number; out: string }): string {
@@ -178,24 +182,64 @@ async function readRuns(orca: OrcaWorkerApi, id: string): Promise<RunMark | null
   return null
 }
 
-async function readCurrentChat(orca: OrcaWorkerApi): Promise<ChatReadResult> {
+const CHOICE_PREFIX = 'chat:'
+let lastChatsNote = ''
+
+async function pickChat(orca: OrcaWorkerApi): Promise<{
+  ctx: { workspaceId?: string; displayName: string } | null
+  chats: ChatChoice[]
+  chosen: ChatChoice | null
+  note: string
+}> {
   const ctx = await orca.host.call('workspace.readContext')
+  if (!ctx) return { ctx: null, chats: [], chosen: null, note: 'no focused workspace' }
+  const notes: string[] = []
+  let chats: ChatChoice[] = []
+  try {
+    const agents = (await orca.host.call('agents.list')).agents
+    chats = agents
+      .filter((a) => a.agent === 'claude' && a.sessionId)
+      .map((a) => ({ sessionId: String(a.sessionId), title: a.title ?? '', state: a.state, startedAt: a.stateStartedAt ?? 0 }))
+    notes.push(`agents.list: ${agents.length} agent(s), ${chats.length} claude chat(s)`)
+  } catch (e) {
+    notes.push(`agents.list failed: ${e instanceof Error ? e.message : String(e)}`)
+  }
+  if (chats.length === 0 && ctx.workspaceId) {
+    try {
+      const listed = await orca.host.call('agent.listSessions', { workspaceId: ctx.workspaceId, limit: 20 })
+      chats = listed.sessions
+        .filter((s) => s.agent === 'claude')
+        .map((s) => ({ sessionId: s.sessionId, title: s.title, state: 'history', startedAt: s.updatedAt }))
+      notes.push(`listSessions: ${chats.length} claude session(s)`)
+    } catch (e) {
+      notes.push(`listSessions failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  const seen = new Set<string>()
+  chats = chats.filter((c) => (seen.has(c.sessionId) ? false : (seen.add(c.sessionId), true)))
+  chats.sort((a, b) => b.startedAt - a.startedAt)
+  const stored = ctx.workspaceId ? await orca.storage.get(CHOICE_PREFIX + ctx.workspaceId) : null
+  const chosen = chats.find((c) => c.sessionId === stored) ?? chats[0] ?? null
+  const note = `ws=${ctx.workspaceId ?? '-'} ${notes.join('; ')} chosen=${chosen?.sessionId ?? '-'}${stored && chosen?.sessionId === stored ? ' (stored)' : ''}`
+  if (note !== lastChatsNote) {
+    orca.log(`pickChat ${note}`)
+    lastChatsNote = note
+  }
+  return { ctx, chats, chosen, note }
+}
+
+async function readCurrentChat(orca: OrcaWorkerApi): Promise<ChatReadResult> {
+  const picked = await pickChat(orca)
+  const ctx = picked.ctx
   if (!ctx) return { ok: false, error: 'no focused workspace' }
   const workspaceId = ctx.workspaceId ?? null
-  const listed = await orca.host.call('agent.listSessions', workspaceId ? { workspaceId, limit: 20 } : { limit: 20 })
-  const sessionsSeen = listed.sessions.slice(0, 10).map((s) => ({
-    sessionId: s.sessionId,
-    agent: s.agent,
-    workspaceId: s.workspaceId,
-    title: s.title
-  }))
-  const session = listed.sessions.find((s) => s.agent === 'claude')
+  const session = picked.chosen
   if (!session) {
-    return { ok: false, error: 'no claude session for the focused workspace', workspaceId, workspaceName: ctx.displayName, sessionsSeen }
+    return { ok: false, error: `no claude chat in the focused workspace (${picked.note})`, workspaceId, workspaceName: ctx.displayName, chats: [] }
   }
   const path = await findTranscript(session.sessionId)
   if (!path) {
-    return { ok: false, error: `no ${session.sessionId}.jsonl under ~/.claude/projects`, workspaceId, workspaceName: ctx.displayName, sessionId: session.sessionId, sessionsSeen }
+    return { ok: false, error: `no ${session.sessionId}.jsonl under ~/.claude/projects`, workspaceId, workspaceName: ctx.displayName, sessionId: session.sessionId, chats: picked.chats }
   }
   const raw = await fs.readFile(path, 'utf8')
   const lines = raw.split('\n').filter((l) => l.trim() !== '')
@@ -234,14 +278,13 @@ async function readCurrentChat(orca: OrcaWorkerApi): Promise<ChatReadResult> {
   let cwd = sessionCwd
   if (!cwd) {
     try {
-      const wsId = session.workspaceId ?? workspaceId
       const listedWs = await orca.host.call('workspace.list')
-      cwd = listedWs.workspaces.find((w) => w.id === wsId)?.path || null
+      cwd = listedWs.workspaces.find((w) => w.id === workspaceId)?.path || null
     } catch {
       cwd = null
     }
   }
-  lastChat = { title: session.title, workspaceId: session.workspaceId ?? workspaceId, sessionId: session.sessionId, cwd }
+  chatInfo.set(session.sessionId, { title: session.title, workspaceId, sessionId: session.sessionId, cwd })
   orca.log(`chat.read session=${session.sessionId} path=${path} lines=${lines.length} blocks=${blocks.length}`)
   return {
     ok: true,
@@ -255,7 +298,7 @@ async function readCurrentChat(orca: OrcaWorkerApi): Promise<ChatReadResult> {
     badLines,
     assistantMessages,
     blocks: last,
-    sessionsSeen
+    chats: picked.chats
   }
 }
 
@@ -270,7 +313,7 @@ class Shell {
   private run: { id: string; text: string; notify: boolean; startedAt: number; started: boolean; out: string } | null = null
   onFinish: ((r: { id: string; text: string; notify: boolean; code: number | null; seconds: number; out: string }) => void) | null = null
 
-  constructor(private orca: OrcaWorkerApi) {}
+  constructor(private orca: OrcaWorkerApi, readonly key: string) {}
 
   beginRun(id: string, text: string, notify: boolean): void {
     this.run = { id, text, notify, startedAt: Date.now(), started: false, out: '' }
@@ -339,11 +382,12 @@ class Shell {
 
   start(cols: number, rows: number, kind?: ShellKind, cwd?: string): void {
     if (this.proc) return
-    if (kind) this.kind = kind
+    void kind
+    this.kind = 'zsh'
     const c = Math.max(20, Math.min(500, Math.floor(cols)))
     const r = Math.max(5, Math.min(200, Math.floor(rows)))
     const dir = ensureZdot()
-    const exec = this.kind === 'bash' ? `exec /bin/bash --rcfile '${dir}/bashrc' -i` : 'exec /bin/zsh -il'
+    const exec = 'exec /bin/zsh -il'
     const inner = `stty cols ${c} rows ${r}; ${exec}`
     const outer = `cat | { /usr/bin/script -q /dev/null /bin/sh -c "$0"; printf '\\n${EXIT_MARK}%s\\n' "$?"; }`
     const proc = spawn('/bin/sh', ['-c', outer, inner], {
@@ -363,10 +407,10 @@ class Shell {
       this.flush()
       this.proc = null
       this.exitCode = code
-      this.orca.log(`term exit code=${code}`)
-      this.orca.panels.post('term.exit', { code })
+      this.orca.log(`term exit key=${this.key} code=${code}`)
+      this.orca.panels.post('term.exit', { key: this.key, code })
     })
-    this.orca.log(`term start pid=${proc.pid} shell=${this.kind} size=${c}x${r} cwd=${cwd || homedir()}`)
+    this.orca.log(`term start key=${this.key} pid=${proc.pid} shell=${this.kind} size=${c}x${r} cwd=${cwd || homedir()}`)
   }
 
   stop(): void {
@@ -423,29 +467,37 @@ class Shell {
     this.pending = ''
     this.backlog = (this.backlog + data).slice(-BACKLOG_MAX)
     for (let i = 0; i < data.length; i += 60_000) {
-      this.orca.panels.post('term.output', { data: data.slice(i, i + 60_000) })
+      this.orca.panels.post('term.output', { key: this.key, data: data.slice(i, i + 60_000) })
     }
   }
 }
 
-let current: Shell | null = null
+const shells = new Map<string, Shell>()
 let stopFollow: (() => void) | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const shell = new Shell(orca)
-  current = shell
+  function shellFor(key: string): Shell {
+    let s = shells.get(key)
+    if (!s) {
+      s = new Shell(orca, key)
+      s.onFinish = (r) => notifyFinished(key, r)
+      shells.set(key, s)
+    }
+    return s
+  }
 
-  shell.onFinish = (r) => {
+  function notifyFinished(key: string, r: { id: string; text: string; notify: boolean; code: number | null; seconds: number; out: string }): void {
     void (async () => {
       let notified = false
       let chat: string | undefined
       let error: string | undefined
+      const info = chatInfo.get(key)
       try {
-        const target = r.notify ? await findOrcaChat() : null
+        const target = r.notify ? await findOrcaChat(info) : null
         if (!r.notify) {
           error = 'notification off'
         } else if (!target) {
-          error = `no Orca chat titled ${JSON.stringify(lastChat?.title ?? '')}`
+          error = `no Orca chat in workspace ${info?.workspaceId ?? '?'} (title ${JSON.stringify(info?.title ?? '')})`
         } else {
           chat = target.title
           await run(ORCA_CLI, ['agent', 'send', `orca_session_id:${target.id}`, notifyText(r), '--json'])
@@ -454,8 +506,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       } catch (e) {
         error = e instanceof Error ? e.message : String(e)
       }
-      orca.log(`run.finished id=${r.id} code=${r.code} seconds=${r.seconds.toFixed(1)} notified=${notified}${chat ? ` chat=${chat}` : ''}${error ? ` error=${error}` : ''}`)
-      orca.panels.post('run.finished', { id: r.id, code: r.code, seconds: r.seconds, notified, chat, error })
+      orca.log(`run.finished key=${key} id=${r.id} code=${r.code} seconds=${r.seconds.toFixed(1)} notified=${notified}${chat ? ` chat=${chat}` : ''}${error ? ` error=${error}` : ''}`)
+      orca.panels.post('run.finished', { key, id: r.id, code: r.code, seconds: r.seconds, notified, chat, error })
     })()
   }
 
@@ -477,10 +529,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (followBusy) return null
     followBusy = true
     try {
-      const ctx = await orca.host.call('workspace.readContext')
-      const wsId = ctx?.workspaceId ?? ''
-      const listed = await orca.host.call('agent.listSessions', wsId ? { workspaceId: wsId, limit: 20 } : { limit: 20 })
-      const session = listed.sessions.find((s) => s.agent === 'claude')
+      const picked = await pickChat(orca)
+      const wsId = picked.ctx?.workspaceId ?? ''
+      const session = picked.chosen
       let stamp = 'none'
       if (session) {
         const path = await findTranscript(session.sessionId)
@@ -489,7 +540,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           stamp = `${path}:${st.size}:${st.mtimeMs}`
         }
       }
-      const key = `${wsId}|${session?.sessionId ?? ''}|${stamp}`
+      const chatsKey = picked.chats.map((c) => `${c.sessionId}=${c.title}`).join(',')
+      const key = `${wsId}|${session?.sessionId ?? ''}|${stamp}|${chatsKey}`
       if (!force && key === followKey) return null
       followKey = key
       const result = await readCurrentChat(orca)
@@ -504,6 +556,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  orca.panels.handle('chat.choose', async ({ workspaceId, sessionId }) => {
+    await orca.storage.set(CHOICE_PREFIX + workspaceId, sessionId)
+    orca.log(`chat.choose ws=${workspaceId} session=${sessionId}`)
+    return (await followTick(true)) ?? (await readCurrentChat(orca))
+  })
+
   orca.panels.handle('chat.follow', async () => {
     if (!followTimer) {
       followTimer = setInterval(() => void followTick(false), FOLLOW_MS)
@@ -515,16 +573,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     return (await followTick(true)) ?? { ok: false, error: 'busy, try again' }
   })
 
-  orca.panels.handle('term.attach', async ({ cols, rows, kind }) => {
-    if (!shell.state().running) shell.start(cols, rows, kind, await shellCwd(orca))
-    return { ...shell.state(), backlog: shell.getBacklog() }
+  orca.panels.handle('term.attach', async ({ key, cols, rows, kind }) => {
+    const shell = shellFor(key)
+    if (!shell.state().running) shell.start(cols, rows, kind, await shellCwd(orca, key))
+    return { ...shell.state(), key, backlog: shell.getBacklog() }
   })
 
-  orca.panels.handle('term.input', async ({ data }) => ({ ok: shell.write(data) }))
+  orca.panels.handle('term.input', async ({ key, data }) => ({ ok: shellFor(key).write(data) }))
 
-  orca.panels.handle('term.resize', async ({ cols, rows }) => shell.resize(cols, rows))
+  orca.panels.handle('term.resize', async ({ key, cols, rows }) => shellFor(key).resize(cols, rows))
 
-  orca.panels.handle('term.run', async ({ id, text, notify }) => {
+  orca.panels.handle('term.run', async ({ key, id, text, notify }) => {
+    const shell = shellFor(key)
     const prev = await readRuns(orca, id)
     shell.beginRun(id, text, notify !== false)
     if (!shell.write(shell.pasteFor(text))) return { ok: false, runs: prev, error: 'terminal not running' }
@@ -532,20 +592,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     const runs: RunMark = prev ? { count: prev.count + 1, first: prev.first, last: now } : { count: 1, first: now, last: now }
     await orca.storage.set(SENT_PREFIX + id, runs)
     orca.panels.post('block.sent', { id, runs })
-    orca.log(`term.run id=${id} bytes=${text.length} run=${runs.count}`)
+    orca.log(`term.run key=${key} id=${id} bytes=${text.length} run=${runs.count}`)
     return { ok: true, runs }
   })
 
-  orca.panels.handle('term.restart', async ({ cols, rows, kind }) => {
+  orca.panels.handle('term.restart', async ({ key, cols, rows, kind }) => {
+    const shell = shellFor(key)
     shell.stop()
-    const cwd = await shellCwd(orca)
+    const cwd = await shellCwd(orca, key)
     await new Promise((r) => setTimeout(r, 300))
     shell.start(cols, rows, kind, cwd)
-    return shell.state()
+    return { ...shell.state(), key }
   })
 }
 
 export function deactivate(): void {
   stopFollow?.()
-  current?.stop()
+  for (const s of shells.values()) s.stop()
 }

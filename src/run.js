@@ -45,13 +45,27 @@
   let pos = -1
   let sessionId = null
   let sentSize = ''
+  let termKey = null
+
+  async function attachTerm(key) {
+    if (!key || key === termKey) return
+    termKey = key
+    sentSize = ''
+    fit.fit()
+    term.reset()
+    const s = await orca.plugin.request('term.attach', { key, cols: term.cols, rows: term.rows, kind: 'zsh' })
+    if (key !== termKey) return
+    if (s.backlog) term.write(s.backlog)
+    refit()
+  }
 
   function refit() {
     fit.fit()
-    const size = `${term.cols}x${term.rows}`
+    if (!termKey) return
+    const size = `${termKey}:${term.cols}x${term.rows}`
     if (size === sentSize) return
     orca.plugin
-      .request('term.resize', { cols: term.cols, rows: term.rows })
+      .request('term.resize', { key: termKey, cols: term.cols, rows: term.rows })
       .then((r) => {
         if (r.ok) sentSize = size
         else setStatus(`resize failed: ${r.error}`)
@@ -88,7 +102,43 @@
     $('run').textContent = runs && runs.count ? '▶ Run again' : '▶ Run'
   }
 
+  let workspaceId = null
+
+  function renderChats(r) {
+    const sel = $('chat')
+    const chats = (r && r.chats) || []
+    if (r && r.workspaceId) workspaceId = r.workspaceId
+    sel.textContent = ''
+    if (chats.length === 0) {
+      const o = document.createElement('option')
+      o.textContent = 'no Claude chat in this workspace'
+      sel.append(o)
+      sel.disabled = true
+      return
+    }
+    sel.disabled = false
+    for (const c of chats) {
+      const o = document.createElement('option')
+      o.value = c.sessionId
+      o.textContent = `${c.title || '(untitled)'} · ${c.state} · ${c.sessionId.slice(0, 8)}`
+      if (c.sessionId === r.sessionId) o.selected = true
+      sel.append(o)
+    }
+  }
+
+  $('chat').addEventListener('change', async () => {
+    const sessionId = $('chat').value
+    if (!workspaceId || !sessionId) return
+    setStatus('switching chat…')
+    try {
+      applyUpdate(await orca.plugin.request('chat.choose', { workspaceId, sessionId }))
+    } catch (e) {
+      setStatus(`choose failed: ${e.message || e}`)
+    }
+  })
+
   function applyUpdate(r) {
+    renderChats(r)
     if (!r || !r.ok) {
       setStatus(r ? `read failed: ${r.error}` : 'no data')
       return
@@ -107,6 +157,7 @@
     }
     setStatus(`${r.workspaceName} · ${r.sessionTitle || r.sessionId} · ${blocks.length} shell block(s)`)
     render()
+    attachTerm(r.sessionId).catch((e) => setStatus(`attach failed: ${e.message || e}`))
   }
 
   orca.on('theme', () => {
@@ -115,8 +166,8 @@
     fit.fit()
   })
 
-  orca.plugin.on('term.output', (p) => term.write(p.data))
-  orca.plugin.on('term.exit', (p) => setStatus(`shell exited (code ${p.code})`))
+  orca.plugin.on('term.output', (p) => { if (p.key === termKey) term.write(p.data) })
+  orca.plugin.on('term.exit', (p) => { if (p.key === termKey) setStatus(`shell exited (code ${p.code})`) })
   orca.plugin.on('chat.update', applyUpdate)
   orca.storage
     .get('notifyChat')
@@ -127,6 +178,7 @@
   })
 
   orca.plugin.on('run.finished', (p) => {
+    if (p.key !== termKey) return
     const where = p.notified ? `sent to chat «${p.chat}»` : p.error === 'notification off' ? 'chat not notified (off)' : `NOT sent to chat: ${p.error}`
     setStatus(`block finished: exit ${p.code === null ? '?' : p.code}, ${p.seconds.toFixed(1)} s · ${where}`)
   })
@@ -139,7 +191,8 @@
   })
 
   term.onData((data) => {
-    orca.plugin.request('term.input', { data }).catch((e) => setStatus(`input failed: ${e.message || e}`))
+    if (!termKey) return
+    orca.plugin.request('term.input', { key: termKey, data }).catch((e) => setStatus(`input failed: ${e.message || e}`))
   })
 
   $('first').addEventListener('click', () => { pos = 0; render() })
@@ -149,10 +202,10 @@
 
   $('run').addEventListener('click', async () => {
     const b = current()
-    if (!b) return
+    if (!b || !termKey) return
     $('run').disabled = true
     try {
-      const res = await orca.plugin.request('term.run', { id: b.id, text: b.text, notify: $('notify').checked })
+      const res = await orca.plugin.request('term.run', { key: termKey, id: b.id, text: b.text, notify: $('notify').checked })
       if (res.ok) {
         b.runs = res.runs
       } else {
@@ -165,50 +218,21 @@
     term.focus()
   })
 
-  let shellKind = 'zsh'
-
-  function showKind(kind) {
-    shellKind = kind
-    for (const b of document.querySelectorAll('#shellsw button')) {
-      b.setAttribute('aria-checked', String(b.dataset.kind === kind))
-    }
-  }
-
-  async function restartShell(kind) {
+  async function restartShell() {
+    if (!termKey) return
     fit.fit()
-    const s = await orca.plugin.request('term.restart', { cols: term.cols, rows: term.rows, kind })
-    sentSize = `${term.cols}x${term.rows}`
+    const s = await orca.plugin.request('term.restart', { key: termKey, cols: term.cols, rows: term.rows, kind: 'zsh' })
+    sentSize = `${termKey}:${term.cols}x${term.rows}`
     term.reset()
-    if (s.kind) showKind(s.kind)
-    setStatus(s.running ? `${s.kind} pid ${s.pid}` : 'shell not running')
+    setStatus(s.running ? `zsh pid ${s.pid}` : 'shell not running')
   }
 
   $('restart').addEventListener('click', () => {
-    restartShell(shellKind).catch((e) => setStatus(`restart failed: ${e.message || e}`))
+    restartShell().catch((e) => setStatus(`restart failed: ${e.message || e}`))
   })
 
-  for (const b of document.querySelectorAll('#shellsw button')) {
-    b.addEventListener('click', () => {
-      const kind = b.dataset.kind
-      if (kind === shellKind) return
-      orca.storage.set('shellKind', kind).catch(() => {})
-      restartShell(kind).catch((e) => setStatus(`restart failed: ${e.message || e}`))
-    })
-  }
-
   async function start() {
-    let wanted = 'zsh'
-    try {
-      const v = await orca.storage.get('shellKind')
-      if (v === 'bash' || v === 'zsh') wanted = v
-    } catch (e) {}
-    showKind(wanted)
     fit.fit()
-    const s = await orca.plugin.request('term.attach', { cols: term.cols, rows: term.rows, kind: wanted })
-    if (s.kind) showKind(s.kind)
-    term.reset()
-    if (s.backlog) term.write(s.backlog)
-    refit()
     applyUpdate(await orca.plugin.request('chat.follow'))
   }
 

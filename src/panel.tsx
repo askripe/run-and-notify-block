@@ -32,9 +32,9 @@ export default function Panel() {
           <Text>Error: {r.error}</Text>
           {r.workspaceId ? <Text size="xs">workspace: {r.workspaceId}</Text> : null}
           {r.sessionId ? <Text size="xs">session: {r.sessionId}</Text> : null}
-          {(r.sessionsSeen ?? []).map((s) => (
+          {(r.chats ?? []).map((s) => (
             <Text size="xs">
-              {s.agent} {s.sessionId} ws={String(s.workspaceId)} {s.title}
+              {s.sessionId} {s.state} {s.title}
             </Text>
           ))}
         </Stack>

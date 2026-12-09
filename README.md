@@ -15,7 +15,8 @@ result back to that chat.
 - **Runs it where you can see it.** The panel holds an xterm.js terminal backed by a persistent zsh
   or bash started by the worker (`/usr/bin/script` gives it a pty). **▶ Run** pastes the block into
   that shell: zsh gets one bracketed paste, bash 3.2 gets the lines one by one. You can also type in
-  the terminal.
+  the terminal. The shell starts in the session's directory (the `cwd` recorded in the transcript),
+  else in the workspace path, else in `~`; **Restart shell** picks it up again for the current chat.
 - **Marks repeated runs.** Each block keeps a run counter and the time of its last run
   (`✓ ran N× · last HH:MM:SS`). Running a block again is allowed and counted.
 - **Reports to the chat.** With **Notify chat** on (the default), when the block finishes the worker

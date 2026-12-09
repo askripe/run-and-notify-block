@@ -96,7 +96,22 @@ function plain(s: string): string {
     .replace(/\r/g, '')
 }
 
-let lastChat: { title: string; workspaceId: string | null; sessionId: string } | null = null
+let lastChat: { title: string; workspaceId: string | null; sessionId: string; cwd: string | null } | null = null
+
+async function shellCwd(orca: OrcaWorkerApi): Promise<string> {
+  if (!lastChat) {
+    try {
+      await readCurrentChat(orca)
+    } catch {}
+  }
+  const dir = lastChat?.cwd
+  if (dir) {
+    try {
+      if ((await fs.stat(dir)).isDirectory()) return dir
+    } catch {}
+  }
+  return homedir()
+}
 
 async function findOrcaChat(): Promise<{ id: string; title: string } | null> {
   if (!lastChat) return null
@@ -186,6 +201,7 @@ async function readCurrentChat(orca: OrcaWorkerApi): Promise<ChatReadResult> {
   const lines = raw.split('\n').filter((l) => l.trim() !== '')
   let badLines = 0
   let assistantMessages = 0
+  let sessionCwd: string | null = null
   const blocks: ChatBlock[] = []
   for (const line of lines) {
     let entry: any
@@ -195,6 +211,7 @@ async function readCurrentChat(orca: OrcaWorkerApi): Promise<ChatReadResult> {
       badLines++
       continue
     }
+    if (entry && typeof entry.cwd === 'string' && entry.cwd) sessionCwd = entry.cwd
     const texts = assistantTexts(entry)
     if (texts.length === 0) continue
     assistantMessages++
@@ -214,7 +231,17 @@ async function readCurrentChat(orca: OrcaWorkerApi): Promise<ChatReadResult> {
   for (const b of last) {
     b.runs = await readRuns(orca, b.id)
   }
-  lastChat = { title: session.title, workspaceId: session.workspaceId ?? workspaceId, sessionId: session.sessionId }
+  let cwd = sessionCwd
+  if (!cwd) {
+    try {
+      const wsId = session.workspaceId ?? workspaceId
+      const listedWs = await orca.host.call('workspace.list')
+      cwd = listedWs.workspaces.find((w) => w.id === wsId)?.path || null
+    } catch {
+      cwd = null
+    }
+  }
+  lastChat = { title: session.title, workspaceId: session.workspaceId ?? workspaceId, sessionId: session.sessionId, cwd }
   orca.log(`chat.read session=${session.sessionId} path=${path} lines=${lines.length} blocks=${blocks.length}`)
   return {
     ok: true,
@@ -310,7 +337,7 @@ class Shell {
     return this.kind === 'zsh' ? `\x1b[200~${text}\x1b[201~\r` : `${text}\r`
   }
 
-  start(cols: number, rows: number, kind?: ShellKind): void {
+  start(cols: number, rows: number, kind?: ShellKind, cwd?: string): void {
     if (this.proc) return
     if (kind) this.kind = kind
     const c = Math.max(20, Math.min(500, Math.floor(cols)))
@@ -320,7 +347,7 @@ class Shell {
     const inner = `stty cols ${c} rows ${r}; ${exec}`
     const outer = `cat | { /usr/bin/script -q /dev/null /bin/sh -c "$0"; printf '\\n${EXIT_MARK}%s\\n' "$?"; }`
     const proc = spawn('/bin/sh', ['-c', outer, inner], {
-      cwd: homedir(),
+      cwd: cwd || homedir(),
       detached: true,
       env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor', ZDOTDIR: dir, BASH_SILENCE_DEPRECATION_WARNING: '1' }
     })
@@ -339,7 +366,7 @@ class Shell {
       this.orca.log(`term exit code=${code}`)
       this.orca.panels.post('term.exit', { code })
     })
-    this.orca.log(`term start pid=${proc.pid} shell=${this.kind} size=${c}x${r}`)
+    this.orca.log(`term start pid=${proc.pid} shell=${this.kind} size=${c}x${r} cwd=${cwd || homedir()}`)
   }
 
   stop(): void {
@@ -489,7 +516,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('term.attach', async ({ cols, rows, kind }) => {
-    shell.start(cols, rows, kind)
+    if (!shell.state().running) shell.start(cols, rows, kind, await shellCwd(orca))
     return { ...shell.state(), backlog: shell.getBacklog() }
   })
 
@@ -511,8 +538,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('term.restart', async ({ cols, rows, kind }) => {
     shell.stop()
+    const cwd = await shellCwd(orca)
     await new Promise((r) => setTimeout(r, 300))
-    shell.start(cols, rows, kind)
+    shell.start(cols, rows, kind, cwd)
     return shell.state()
   })
 }

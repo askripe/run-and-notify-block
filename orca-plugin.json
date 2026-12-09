@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "run-and-notify-block",
   "name": "Run and Notify Block",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Follows the focused workspace's Claude native chat, lists its shell code blocks, runs the chosen block in a zsh or bash terminal inside the sidebar panel and reports the result back to the chat.",
   "license": "Apache-2.0",
   "repository": "https://github.com/askripe/run-and-notify-block",

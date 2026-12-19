@@ -231,6 +231,22 @@ async function cliJson(args: string[], timeoutMs = 20_000): Promise<any> {
   return data?.result
 }
 
+const canonicalIds = new Map<string, string>()
+
+async function canonicalWorkspaceId(ws: string | undefined): Promise<string | undefined> {
+  if (!ws || !ws.startsWith('identity:')) return ws
+  const known = canonicalIds.get(ws)
+  if (known) return known
+  try {
+    const id = (await cliJson(['worktree', 'show', '--worktree', ws]))?.worktree?.id
+    if (!id) return ws
+    canonicalIds.set(ws, String(id))
+    return String(id)
+  } catch {
+    return ws
+  }
+}
+
 async function remoteChats(): Promise<ChatChoice[]> {
   if (Date.now() - remoteCache.at < REMOTE_CACHE_MS) return remoteCache.chats
   const envs = (await cliJson(['environment', 'list']))?.environments ?? []
@@ -303,7 +319,8 @@ async function pickChat(orca: OrcaWorkerApi): Promise<{
   chosen: ChatChoice | null
   note: string
 }> {
-  const ctx = await orca.host.call('workspace.readContext')
+  const rawCtx = await orca.host.call('workspace.readContext')
+  const ctx = rawCtx?.workspaceId ? { ...rawCtx, workspaceId: await canonicalWorkspaceId(rawCtx.workspaceId) } : rawCtx
   if (!ctx) {
     let chats: ChatChoice[] = []
     let note = 'no focused workspace; '

@@ -40,7 +40,8 @@ machine and on paired Orca servers.
   `--environment` for a paired server). The output is read from the terminal from a cursor taken
   just before the block was sent, without the echoed command and the final prompt. The end of a
   block and its exit code come from a shell hook the plugin types into the terminal when it
-  creates it: after each command it sets the terminal title to `chat-run-<id> rc=<code> n=<count>`.
+  creates it: after each command it prints a short line, `[chat-run rc=<code> n=<count>]`. The line
+  stays visible in the terminal and is cut out of the message to the chat.
 - **Runs blocks from the terminal itself** (for example from Orca's phone app, which shows no
   plugin panels). When it creates the terminal the plugin also writes `~/.orca-chat-run.js` and
   `~/.orca-chat-run.zsh` on that machine and defines three zsh commands there:

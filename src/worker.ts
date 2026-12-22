@@ -695,13 +695,21 @@ function rtSetup(name: string, worktreeId: string): string[] {
   const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64')
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
   return [
-    ` print -r -- ${q(b64(CR_JS))} | base64 -D > ~/.orca-chat-run.js; print -r -- ${q(b64(CR_ZSH))} | base64 -D > ~/.orca-chat-run.zsh; export CR_WT=${q(worktreeId)}; source ~/.orca-chat-run.zsh`,
-    ` __cr_n=0; __cr_rc=0; __cr_save(){ __cr_rc=$?; }; __cr_emit(){ __cr_n=$((__cr_n+1)); printf '\\033]2;${name} rc=%s n=%s\\007' "$__cr_rc" "$__cr_n"; };` +
-      ' if [ -n "$ZSH_VERSION" ]; then precmd_functions=(__cr_save $precmd_functions __cr_emit); else PROMPT_COMMAND="__cr_save${PROMPT_COMMAND:+; $PROMPT_COMMAND}; __cr_emit"; fi; clear'
+    ` __cr_n=\${__cr_n:-0}; __cr_rc=0; __cr_save(){ __cr_rc=$?; }; __cr_emit(){ __cr_n=$((__cr_n+1)); printf '[chat-run rc=%s n=%s]\\n' "$__cr_rc" "$__cr_n"; };` +
+      ' if [ -n "$ZSH_VERSION" ]; then precmd_functions=(__cr_save ${precmd_functions:#__cr_*} __cr_emit); else case "$PROMPT_COMMAND" in *__cr_emit*) ;; *) PROMPT_COMMAND="__cr_save${PROMPT_COMMAND:+; $PROMPT_COMMAND}; __cr_emit" ;; esac; fi',
+    ` print -r -- ${q(b64(CR_JS))} | base64 -D > ~/.orca-chat-run.js; print -r -- ${q(b64(CR_ZSH))} | base64 -D > ~/.orca-chat-run.zsh; export CR_WT=${q(worktreeId)}; source ~/.orca-chat-run.zsh; clear`
   ]
 }
 
-const RT_TITLE = /rc=(-?\d+) n=(\d+)/
+// The shell hook prints this line after every command. It must stay in the output: Orca 1.4.316 does not
+// report a title set by the shell, and `terminal read` drops text the shell erases. Keep it short: phones wrap.
+const RT_MARK = /\[chat-run rc=(-?\d+) n=(\d+)\][ \t]*$/gm
+
+function lastMark(text: string): { rc: number; n: number } | null {
+  const m = [...text.matchAll(RT_MARK)].pop()
+  return m ? { rc: Number(m[1]), n: Number(m[2]) } : null
+}
+
 const RT_ID_PREFIX = 'rterm:'
 const RT_POLL_MS = 300
 const RT_INPUT_MS = 50
@@ -714,6 +722,7 @@ class RemoteTerm {
   terminalId: string | null = null
   lines: string[] = []
   private busy = false
+  private gen = 0
 
   readonly name: string
 
@@ -730,9 +739,9 @@ class RemoteTerm {
     return ws.startsWith('folder:') ? ws : `id:${ws}`
   }
 
-  private async list(): Promise<{ handle: string; text: string }[]> {
+  private async list(): Promise<{ handle: string; title: string }[]> {
     const r = await this.cli(['terminal', 'list', '--worktree', this.selector()])
-    return (r?.terminals ?? []).map((t: any) => ({ handle: String(t.handle ?? t.id ?? ''), text: JSON.stringify(t) }))
+    return (r?.terminals ?? []).map((t: any) => ({ handle: String(t.handle ?? t.id ?? ''), title: String(t.title ?? '') }))
   }
 
   private async show(): Promise<any> {
@@ -752,10 +761,11 @@ class RemoteTerm {
     return false
   }
 
+  // Match the title only: a terminal's preview holds its last output, which may mention this name too.
   private async find(): Promise<string | null> {
     const terms = await this.list()
     const stored = (await this.orca.storage.get(RT_ID_PREFIX + this.key)) as string | null
-    const found = (stored ? terms.find((t) => t.handle === stored) : undefined) ?? terms.find((t) => t.text.includes(this.name))
+    const found = (stored ? terms.find((t) => t.handle === stored) : undefined) ?? terms.find((t) => t.title === this.name || t.title.startsWith(`${this.name} `))
     if (found && found.handle !== stored) await this.orca.storage.set(RT_ID_PREFIX + this.key, found.handle)
     return found?.handle ?? null
   }
@@ -765,6 +775,8 @@ class RemoteTerm {
     const found = await this.find()
     if (found) {
       this.terminalId = found
+      // a terminal created by an older version has no marker hook yet
+      if ((await this.mark(2000)) === null) await this.setup()
       return found
     }
     const stored = (await this.orca.storage.get(RT_ID_PREFIX + this.key)) as string | null
@@ -776,19 +788,14 @@ class RemoteTerm {
     this.terminalId = String(handle)
     this.orca.log(`rterm create key=${this.key} name=${this.name} host=${this.chat.hostName} worktree=${this.chat.workspaceId} handle=${handle}`)
     if (!(await this.waitWritable(10_000))) throw new Error(`terminal ${handle} did not become writable within 10 s`)
-    for (const line of rtSetup(this.name, String(this.chat.workspaceId))) {
-      await this.cli(['terminal', 'send', '--terminal', this.terminalId, '--text', `${line}\r`])
-      await sleep(300)
-    }
-    for (let i = 0; i < 25; i++) {
-      if ((await this.title()) !== null) break
-      await sleep(400)
-    }
+    await this.setup()
     return this.terminalId
   }
 
   async restart(): Promise<string> {
-    if (this.busy) throw new Error('a block is still running')
+    if (this.busy) this.orca.log(`rterm restart key=${this.key} name=${this.name} drops the running block`)
+    this.gen++
+    this.busy = false
     if (!this.chat.workspaceId) throw new Error('chat has no workspace id')
     const old = await this.find()
     if (old) {
@@ -809,15 +816,32 @@ class RemoteTerm {
     } catch {}
   }
 
-  async title(): Promise<{ rc: number; n: number } | null> {
+  async mark(limit = 50): Promise<{ rc: number; n: number; exited: boolean } | null> {
     if (!this.terminalId) return null
     try {
-      const s = JSON.stringify(await this.show())
-      const at = s.indexOf(this.name)
-      const m = at >= 0 ? RT_TITLE.exec(s.slice(at, at + this.name.length + 40)) : null
-      return m ? { rc: Number(m[1]), n: Number(m[2]) } : null
+      const t = (await this.cli(['terminal', 'read', '--terminal', this.terminalId, '--limit', String(limit)]))?.terminal
+      const m = lastMark((t?.tail ?? []).map((l: any) => plain(String(l))).join('\n'))
+      const exited = t?.status === 'exited'
+      return m || exited ? { rc: m?.rc ?? 0, n: m?.n ?? 0, exited } : null
     } catch {
       return null
+    }
+  }
+
+  // The short hook line goes first, the long one only after the hook has answered: while the shell is still
+  // starting, the macOS tty keeps about 1024 characters of a line and drops the rest with its closing quote.
+  private async setup(): Promise<void> {
+    let n = 0
+    for (const line of rtSetup(this.name, String(this.chat.workspaceId))) {
+      await this.cli(['terminal', 'send', '--terminal', String(this.terminalId), '--text', `${line}\r`])
+      let m: { rc: number; n: number; exited: boolean } | null = null
+      for (let i = 0; i < 40 && !(m && m.n > n); i++) {
+        await sleep(400)
+        m = await this.mark()
+        if (m?.exited) throw new Error('the terminal has exited')
+      }
+      if (!m || m.n <= n) throw new Error('the shell did not answer the setup; use Restart shell')
+      n = m.n
     }
   }
 
@@ -873,12 +897,13 @@ class RemoteTerm {
   async run(text: string, onDone: (r: { code: number | null; seconds: number; out: string }) => void): Promise<void> {
     if (this.busy) throw new Error('a block is still running')
     this.busy = true
+    const gen = ++this.gen
     try {
       const terminalId = await this.ensure()
       const rd0 = await this.cli(['terminal', 'read', '--terminal', terminalId, '--limit', '1']).catch(() => null)
       const cursor0 = rd0?.terminal?.latestCursor ?? rd0?.terminal?.nextCursor ?? null
       const before = cursor0 === null ? await this.read() : []
-      const n0 = (await this.title())?.n ?? 0
+      const n0 = (await this.mark(2000))?.n ?? 0
       await this.cli(['terminal', 'send', '--terminal', terminalId, '--text', `\x1b[200~${text}\x1b[201~\r`])
       const startedAt = Date.now()
       void (async () => {
@@ -888,13 +913,14 @@ class RemoteTerm {
         try {
           while (Date.now() - startedAt < RT_MAX_MS) {
             await sleep(RT_RUN_POLL_MS)
-            const st = await this.title()
+            if (gen !== this.gen) return
+            const st = await this.mark()
             if (st && st.n > lastN) {
               lastN = st.n
               lastRc = st.rc
               changedAt = Date.now()
             }
-            if (changedAt && Date.now() - changedAt >= RT_SETTLE_MS) break
+            if (st?.exited || (changedAt && Date.now() - changedAt >= RT_SETTLE_MS)) break
           }
           let out = ''
           if (cursor0 !== null) {
@@ -915,13 +941,13 @@ class RemoteTerm {
             while (common < before.length && common < after.length && before[common] === after[common]) common++
             out = after.slice(common).join('\n')
           }
-          onDone({ code: changedAt ? lastRc : null, seconds: ((changedAt || Date.now()) - startedAt) / 1000, out: cleanOut(out, text) })
+          onDone({ code: changedAt ? lastRc : null, seconds: ((changedAt || Date.now()) - startedAt) / 1000, out: cleanOut(out.replace(RT_MARK, ''), text) })
         } finally {
-          this.busy = false
+          if (gen === this.gen) this.busy = false
         }
       })()
     } catch (e) {
-      this.busy = false
+      if (gen === this.gen) this.busy = false
       throw e
     }
   }

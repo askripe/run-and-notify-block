@@ -9,7 +9,8 @@ machine and on paired Orca servers.
 
 - **Lets you pick the chat.** Orca does not tell plugins which chat tab is selected, so the panel
   lists the Claude chats of the focused workspace and you choose one. The choice is remembered per
-  workspace; the default is the newest.
+  workspace; the default is the newest chat that has a shell block (the newest one when none of the
+  five newest has any). Compacting a chat makes it the newest, so the newest alone is not enough.
   - Workspace on this machine: the chats come from `agents.list`; the blocks from the chat's
     transcript `~/.claude/projects/*/<sessionId>.jsonl`.
   - Workspace on a paired Orca server (focused, or when Orca gives the plugin no focused
@@ -45,7 +46,7 @@ machine and on paired Orca servers.
 - **Runs blocks from the terminal itself** (for example from Orca's phone app, which shows no
   plugin panels). When it creates the terminal the plugin also writes `~/.orca-chat-run.js` and
   `~/.orca-chat-run.zsh` on that machine and defines three zsh commands there:
-  - `crl` lists the numbered blocks of the newest Claude chat of this workspace;
+  - `crl` lists the numbered blocks of this workspace's default Claude chat (same rule as the panel);
   - `crr N` prints block N, runs it in this terminal and tells the chat the exit code and the
     duration (without the output: it stays in the terminal);
   - `crrl` does the same for the last block.

@@ -276,6 +276,55 @@ async function remoteChats(): Promise<ChatChoice[]> {
   return chats
 }
 
+function hasShellBlock(text: string): boolean {
+  for (const m of text.matchAll(FENCE)) if (LANGS.has((m[1] || '').toLowerCase())) return true
+  return false
+}
+
+const DEFAULT_LOOKUP = 5
+const blockKnown = new Map<string, { stamp: string; has: boolean }>()
+
+async function chatHasBlocks(c: ChatChoice): Promise<boolean> {
+  try {
+    if (c.host) {
+      const stamp = String(c.startedAt)
+      const known = blockKnown.get(c.sessionId)
+      if (known?.stamp === stamp) return known.has
+      const entries: any[] = (await cliJson(['agent', 'read', `orca_session_id:${c.orcaId}`, '--limit', '100', '--environment', c.host], 30_000))?.entries ?? []
+      const has = entries.some((e) => e?.role === 'assistant' && typeof e.text === 'string' && hasShellBlock(e.text))
+      blockKnown.set(c.sessionId, { stamp, has })
+      return has
+    }
+    const known = blockKnown.get(c.sessionId)
+    if (known?.has) return true
+    const path = await findTranscript(c.sessionId)
+    if (!path) return false
+    const st = await fs.stat(path)
+    const stamp = `${st.size}:${st.mtimeMs}`
+    if (known?.stamp === stamp) return known.has
+    const has = (await fs.readFile(path, 'utf8')).split('\n').some((l) => {
+      if (!l.includes('```')) return false
+      try {
+        return assistantTexts(JSON.parse(l)).some(hasShellBlock)
+      } catch {
+        return false
+      }
+    })
+    blockKnown.set(c.sessionId, { stamp, has })
+    return has
+  } catch {
+    return false
+  }
+}
+
+// Compacting a chat makes it the newest one, so "newest" alone can land on a chat with nothing to run.
+async function defaultChat(chats: ChatChoice[]): Promise<ChatChoice | null> {
+  if (chats.length > 1) {
+    for (const c of chats.slice(0, DEFAULT_LOOKUP)) if (await chatHasBlocks(c)) return c
+  }
+  return chats[0] ?? null
+}
+
 async function readRemoteChat(orca: OrcaWorkerApi, chosen: ChatChoice, chats: ChatChoice[]): Promise<ChatReadResult> {
   const r = await cliJson(['agent', 'read', `orca_session_id:${chosen.orcaId}`, '--limit', '100', '--environment', String(chosen.host)], 30_000)
   const entries: any[] = r?.entries ?? []
@@ -331,7 +380,7 @@ async function pickChat(orca: OrcaWorkerApi): Promise<{
       note += `remote failed: ${e instanceof Error ? e.message : String(e)}`
     }
     const stored = await orca.storage.get(CHOICE_PREFIX + REMOTE_KEY)
-    const chosen = chats.find((c) => c.sessionId === stored) ?? chats[0] ?? null
+    const chosen = chats.find((c) => c.sessionId === stored) ?? (await defaultChat(chats))
     note += ` chosen=${chosen?.sessionId ?? '-'}`
     if (note !== lastChatsNote) {
       orca.log(`pickChat ${note}`)
@@ -356,7 +405,7 @@ async function pickChat(orca: OrcaWorkerApi): Promise<{
       notes.push(`remote for this workspace: ${remote.length} chat(s)`)
       if (remote.length > 0) {
         const stored = (await orca.storage.get(CHOICE_PREFIX + ctx.workspaceId)) ?? (await orca.storage.get(CHOICE_PREFIX + REMOTE_KEY))
-        const chosen = remote.find((c) => c.sessionId === stored) ?? remote[0]
+        const chosen = remote.find((c) => c.sessionId === stored) ?? (await defaultChat(remote)) ?? remote[0]
         const note = `ws=${ctx.workspaceId} ${notes.join('; ')} chosen=${chosen.sessionId}`
         if (note !== lastChatsNote) {
           orca.log(`pickChat ${note}`)
@@ -372,7 +421,7 @@ async function pickChat(orca: OrcaWorkerApi): Promise<{
   chats = chats.filter((c) => (seen.has(c.sessionId) ? false : (seen.add(c.sessionId), true)))
   chats.sort((a, b) => b.startedAt - a.startedAt)
   const stored = ctx.workspaceId ? await orca.storage.get(CHOICE_PREFIX + ctx.workspaceId) : null
-  const chosen = chats.find((c) => c.sessionId === stored) ?? chats[0] ?? null
+  const chosen = chats.find((c) => c.sessionId === stored) ?? (await defaultChat(chats))
   const note = `ws=${ctx.workspaceId ?? '-'} ${notes.join('; ')} chosen=${chosen?.sessionId ?? '-'}${stored && chosen?.sessionId === stored ? ' (stored)' : ''}`
   if (note !== lastChatsNote) {
     orca.log(`pickChat ${note}`)
@@ -647,6 +696,7 @@ function chat(wt) {
   const all = (cli(['agent', 'list']).agents || []).filter((a) => a.kind === 'chat' && a.agent === 'claude' && a.worktreeId === wt && a.orcaSessionId)
   all.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
   if (!all.length) throw new Error('no Claude chat in this workspace')
+  if (all.length > 1) for (const c of all.slice(0, 5)) if (blocks(c).length) return c
   return all[0]
 }
 function blocks(c) {
